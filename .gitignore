@@ -51,6 +51,9 @@ Dockerfile.local
 *.temp
 .cache/
 
+# sing-box 运行时缓存
+cache.db
+
 test/
 
 # 自动生成的输出文件

@@ -12,7 +12,7 @@
 """
 import socket
 import concurrent.futures
-from typing import Dict, List, Tuple, Optional
+from typing import List, Tuple
 
 from .constants import PROBE_TIMEOUT, UDP_PROXY_TYPES, TCP_PROXY_TYPES
 
@@ -135,43 +135,3 @@ def probe_nodes(nodes: List[dict], timeout: float = PROBE_TIMEOUT) -> Tuple[bool
                 break
 
     return available >= 1, available, len(all_nodes)
-
-
-def probe_clash_nodes(proxy_nodes: List[dict], timeout: float = PROBE_TIMEOUT) -> Tuple[bool, int, int, int, int]:
-    """
-    Clash 节点探测（带 UDP/TCP 分布统计）
-
-    Returns:
-        (是否可用, 已发现可用数, 节点总数, udp节点数, tcp节点数)
-    """
-    udp_nodes, tcp_nodes = _classify_nodes(proxy_nodes)
-    all_nodes = udp_nodes + tcp_nodes
-    if not all_nodes:
-        return True, 0, 0, 0, 0
-
-    available = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(all_nodes)) as executor:
-        futs = {}
-        for srv, port in udp_nodes:
-            futs[executor.submit(_udp_probe, srv, port, timeout)] = ('udp', srv)
-        for srv, port in tcp_nodes:
-            futs[executor.submit(_tcp_probe, srv, port, timeout)] = ('tcp', srv)
-
-        for fut in concurrent.futures.as_completed(futs):
-            if fut.result():
-                available += 1
-                for pending in futs:
-                    pending.cancel()
-                break
-
-    return available >= 1, available, len(all_nodes), len(udp_nodes), len(tcp_nodes)
-
-
-def get_probe_stats(proxy_nodes: List[dict]) -> Dict[str, int]:
-    """获取探测分布统计（用于日志展示）"""
-    udp_nodes, tcp_nodes = _classify_nodes(proxy_nodes)
-    return {
-        'udp': len(udp_nodes),
-        'tcp': len(tcp_nodes),
-        'total': len(udp_nodes) + len(tcp_nodes),
-    }
