@@ -5,7 +5,7 @@
 """
 import os
 import json
-from typing import List, Tuple
+from typing import List
 
 
 # 项目根目录
@@ -45,29 +45,7 @@ FALLBACK_DNS_SERVERS = ['8.8.8.8', '1.1.1.1', '223.5.5.5', '9.9.9.9']
 
 
 # ============================================================
-# 调度相关
-# ============================================================
-
-def build_proxy_urls(cfg_proxy: dict) -> List[str]:
-    """构建代理订阅 URL 列表（按优先级）"""
-    urls = [cfg_proxy['proxy_url1']]
-    if cfg_proxy.get('proxy_url2'):
-        urls.append(cfg_proxy['proxy_url2'])
-    if cfg_proxy.get('proxy_url3'):
-        urls.append(cfg_proxy['proxy_url3'])
-    return urls
-
-
-def build_singbox_versions(cfg_proxy: dict) -> List[Tuple[str, str]]:
-    """构建 singbox 版本列表 [(version, output_filename), ...]"""
-    return [
-        (cfg_proxy['singbox_version'], cfg_proxy['singbox_output_filename']),
-        (cfg_proxy['singbox_old_version'], cfg_proxy['singbox_old_output_filename']),
-    ]
-
-
-# ============================================================
-# Clash 规则相关常量
+# 特殊域名（sing-box 规则使用）
 # ============================================================
 
 SPECIAL_DOMAIN_SUFFIXES = [
@@ -81,24 +59,6 @@ SPECIAL_EXACT_DOMAINS = [
     "la.btc620.com", "poweredby.jads.co", "s1.kwai.net",
     "vthumb.killcovid2021.com",
 ]
-
-# Loyalsoldier/clash-rules 的 jsdelivr CDN URL（key → (cname, behavior)）
-LOYALSOLDIER_RULES: dict = {
-    'reject':       ('reject.txt', 'domain'),
-    'icloud':       ('icloud.txt', 'domain'),
-    'apple':        ('apple.txt', 'domain'),
-    'google':       ('google.txt', 'domain'),
-    'proxy':        ('proxy.txt', 'domain'),
-    'direct':       ('direct.txt', 'domain'),
-    'private':      ('private.txt', 'domain'),
-    'gfw':          ('gfw.txt', 'domain'),
-    'tld-not-cn':   ('tld-not-cn.txt', 'domain'),
-    'telegramcidr': ('telegramcidr.txt', 'ipcidr'),
-    'cncidr':       ('cncidr.txt', 'ipcidr'),
-    'lancidr':      ('lancidr.txt', 'ipcidr'),
-}
-
-LOYALSOLDIER_BASE = 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/'
 
 
 # ============================================================
