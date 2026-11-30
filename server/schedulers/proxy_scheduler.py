@@ -27,7 +27,7 @@ from logger import get_logger
 from server.utils.constants import (
     load_config, get_project_root,
 )
-from server.utils.http_downloader import fetch_json, fetch_ok
+from server.utils.http_downloader import fetch_json
 from server.utils.node_probe import probe_nodes
 from server.utils.singbox_builder import (
     add_country_tags as singbox_add_country_tags,
@@ -45,29 +45,9 @@ logger = get_logger('NAS_PROXY')
 SINGBOX_USER_AGENT = 'sing-box'
 
 
-def _resolve_proxied_url(url: str, proxies: list) -> str:
-    """
-    为规则集 URL 拼接可用的代理前缀
-
-    规则集 URL 会被写入客户端配置，由 sing-box 运行时下载，
-    因此逐个探测代理前缀（proxy_domains），选用第一个可用的，
-    全部失败则保留原始 URL。
-    """
-    if not proxies or not url:
-        return url
-    for idx, proxy in enumerate(proxies):
-        if fetch_ok(f"{proxy}/{url}"):
-            logger.info(f"规则集使用代理前缀 {proxy} ({idx + 1}/{len(proxies)})")
-            return f"{proxy}/{url}"
-        logger.warning(f"代理前缀不可用: {proxy} ({idx + 1}/{len(proxies)})")
-    logger.warning("所有代理前缀均不可用，规则集保留原始 URL")
-    return url
-
-
 def download_singbox(
     output_dir: str,
     cfg_proxy: dict,
-    proxies: list,
 ) -> bool:
     """
     下载 Singbox 配置
@@ -94,9 +74,8 @@ def download_singbox(
     singbox_add_country_tags(config)
 
     # 模块 C: 处理配置（标准化 + 规则）
-    ruleset_url = _resolve_proxied_url(cfg_proxy['proxy_ruleset'], proxies)
     fixed_port = cfg_proxy.get('fixed_listen_port', 7890)
-    config = singbox_process(config, ruleset_url, fixed_port=fixed_port)
+    config = singbox_process(config, cfg_proxy['proxy_ruleset'], fixed_port=fixed_port)
 
     # 保存主配置（先写临时文件再原子替换，避免写一半留下损坏配置）
     os.makedirs(output_dir, exist_ok=True)
@@ -124,9 +103,8 @@ def sync() -> bool:
     raw = load_config()
     cfg_proxy = raw['proxy']
     output_dir = os.path.join(get_project_root(), 'server', 'output', cfg_proxy['output_dir'])
-    proxies = raw.get('proxy_domains', [])
 
-    if download_singbox(output_dir, cfg_proxy, proxies):
+    if download_singbox(output_dir, cfg_proxy):
         return True
 
     logger.error("Proxy 同步失败")
