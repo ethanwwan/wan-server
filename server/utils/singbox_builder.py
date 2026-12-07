@@ -15,6 +15,7 @@ from typing import Dict, List, Optional
 from .constants import (
     MAX_WORKERS,
     SPECIAL_DOMAIN_SUFFIXES, SPECIAL_EXACT_DOMAINS,
+    FORCE_DIRECT_DOMAINS,
 )
 from .dns_resolver import resolve
 from .geo_locator import get_ip_country, infer_from_server
@@ -229,6 +230,28 @@ def add_route_rules(config: dict, ruleset_url: str) -> dict:
             "outbound": proxy_outbound_tag,
         })
 
+    # 强制直连域名（如 bing.com）：必须插到最前，优先级高于 Global 规则集。
+    # Global_All.json 内含 bing.com/.bing.com 会命中代理出口导致国内搜索失败，
+    # 这里以 domain 精确 + domain_suffix 子域两条规则强制回落到 direct。
+    # 带去重：若已有指向 direct 的同域规则则不再重复插入。
+    direct_existing = set()
+    for r in route['rules'] + rules_to_add:
+        if not isinstance(r, dict) or r.get('outbound') != 'direct':
+            continue
+        for d in (r.get('domain') or []) + (r.get('domain_suffix') or []):
+            if isinstance(d, str):
+                direct_existing.add(d.lstrip('.'))
+    force_exact = [d for d in FORCE_DIRECT_DOMAINS if d not in direct_existing]
+    force_suffix = [f".{d}" for d in FORCE_DIRECT_DOMAINS
+                    if d not in direct_existing]
+    force_rules = []
+    if force_exact:
+        force_rules.append({"domain": force_exact, "outbound": "direct"})
+    if force_suffix:
+        force_rules.append({"domain_suffix": force_suffix, "outbound": "direct"})
+    if force_rules:
+        rules_to_add = force_rules + rules_to_add
+
     if rules_to_add:
         route['rules'] = rules_to_add + route['rules']
 
@@ -382,7 +405,7 @@ def process(config: dict, ruleset_url: str,
     执行顺序：
       1. 标准化 inbound 端口
       2. 确保有 proxy inbound
-      3. 添加自定义路由规则
+      3. 添加自定义路由规则（含强制直连域名，置于最前）
       4. 修复路由规则的 outbound 引用
       5. 修复 DNS server 的 detour
       6. 修复 rule_set 的 download_detour
