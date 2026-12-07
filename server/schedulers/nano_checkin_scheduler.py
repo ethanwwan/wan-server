@@ -142,6 +142,10 @@ class NanoCheckinScheduler(SchedulerBase):
                 f"traffic={info.get('checkin_traffic')}, "
                 f"下次奖励={info.get('next_reward_traffic')})"
             )
+            # 打印状态接口原始返回，便于核对服务端实际字段（脱敏无关，仅状态信息）
+            self.logger.info(
+                f"签到状态原始返回: {json.dumps(info, ensure_ascii=False)}"
+            )
             return True
 
         # 3. 执行签到
@@ -155,6 +159,10 @@ class NanoCheckinScheduler(SchedulerBase):
             return False
 
         if result.get('status') == 'success':
+            # 服务端实际返回字段可能与下面取键不一致，先原样打印完整内容用于核对
+            self.logger.info(
+                f"签到成功原始返回: {json.dumps(result, ensure_ascii=False)}"
+            )
             self.logger.info(
                 f"签到成功: 连续 {result.get('checkin_days')} 天, "
                 f"获得 {result.get('reward_traffic')}, "
