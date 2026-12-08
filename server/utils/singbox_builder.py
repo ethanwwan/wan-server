@@ -3,8 +3,10 @@ sing-box 配置处理器
 
 包含：
   - 节点国家标签注入（DNS → IP 定位 → 域名推断）
-  - inbound 端口标准化
-  - 路由规则添加
+  - inbound 端口标准化与 tun HTTP 代理端口对齐
+  - 顶层 certificate 清理（无 TLS 入站时冗余）
+  - geoip-cn 规则集清理（final=direct 下冗余）
+  - 路由规则添加与 sniff 前置
   - DNS server detour 修复
   - 综合处理入口
 """
@@ -154,6 +156,116 @@ def ensure_proxy_inbound(config: dict) -> dict:
         'listen': '127.0.0.1',
         'listen_port': 7890,
     })
+    return config
+
+
+# ============================================================
+# 配置精简与修复
+# ============================================================
+
+def fix_tun_http_proxy_port(config: dict, fixed_port: int = 7890) -> dict:
+    """
+    将 tun.platform.http_proxy.server_port 对齐到 mixed inbound 的监听端口。
+
+    订阅源常把系统 HTTP 代理指向一个额外端口（如 7891），而实际只有
+    mixed inbound 在监听 7890，导致走系统代理的应用连不上。
+    """
+    for inbound in config.get('inbounds', []):
+        if not isinstance(inbound, dict) or inbound.get('type') != 'tun':
+            continue
+        platform = inbound.get('platform')
+        if not isinstance(platform, dict):
+            continue
+        http_proxy = platform.get('http_proxy')
+        if isinstance(http_proxy, dict):
+            http_proxy['server'] = '127.0.0.1'
+            http_proxy['server_port'] = fixed_port
+    return config
+
+
+def remove_certificate(config: dict) -> dict:
+    """
+    移除顶层 certificate。
+
+    顶层 certificate 只用于服务端 TLS 握手（TLS 入站）。当前入站仅 tun /
+    mixed，均未开启 TLS，该字段不会被使用，属于订阅源带来的冗余配置。
+    """
+    config.pop('certificate', None)
+    return config
+
+
+def remove_geoip_cn(config: dict) -> dict:
+    """
+    删除 geoip-cn 规则集及其所有引用。
+
+    route.final 为 direct，未命中规则的流量本就直连，geoip-cn 只在末尾那条
+    `[geoip-cn, geosite-cn] -> direct` 里出现，命中与否结果都是 direct，纯冗余。
+    geosite-cn 仍被 dns.rules 引用（国内域名走国内 DNS），必须保留。
+
+    防御性处理：若某条规则的 rule_set 仅含 geoip-cn，则删除整条规则；
+    若含多个 tag，则只移除 geoip-cn 这一项。dns.rules 同样处理。
+    """
+    def _strip_refs(rules) -> list:
+        if not isinstance(rules, list):
+            return rules
+        new_rules = []
+        for rule in rules:
+            if not isinstance(rule, dict):
+                new_rules.append(rule)
+                continue
+            ref = rule.get('rule_set')
+            if isinstance(ref, str) and ref == 'geoip-cn':
+                continue
+            if isinstance(ref, list) and 'geoip-cn' in ref:
+                ref = [t for t in ref if t != 'geoip-cn']
+                if not ref:
+                    continue
+                rule['rule_set'] = ref
+            new_rules.append(rule)
+        return new_rules
+
+    route = config.get('route')
+    if isinstance(route, dict):
+        rule_sets = route.get('rule_set')
+        if isinstance(rule_sets, list):
+            route['rule_set'] = [
+                rs for rs in rule_sets
+                if not (isinstance(rs, dict) and rs.get('tag') == 'geoip-cn')
+            ]
+        route['rules'] = _strip_refs(route.get('rules'))
+
+    dns = config.get('dns')
+    if isinstance(dns, dict):
+        dns['rules'] = _strip_refs(dns.get('rules'))
+
+    return config
+
+
+def move_sniff_rules_to_front(config: dict) -> dict:
+    """
+    将 action=sniff 的规则移到 route.rules 最前。
+
+    sniff 不终止路由匹配，只嗅探出域名供后续规则使用；前置后能让基于域名的
+    Global 规则集覆盖那些不走 DNS、直接以 IP 发起的连接。
+    """
+    route = config.get('route')
+    if not isinstance(route, dict):
+        return config
+    rules = route.get('rules')
+    if not isinstance(rules, list):
+        return config
+
+    sniff_rules = [
+        r for r in rules
+        if isinstance(r, dict) and r.get('action') == 'sniff'
+    ]
+    if not sniff_rules or rules[:len(sniff_rules)] == sniff_rules:
+        return config
+
+    route['rules'] = sniff_rules + [
+        r for r in rules
+        if not (isinstance(r, dict) and r.get('action') == 'sniff')
+    ]
     return config
 
 
@@ -405,17 +517,25 @@ def process(config: dict, ruleset_url: str,
     执行顺序：
       1. 标准化 inbound 端口
       2. 确保有 proxy inbound
-      3. 添加自定义路由规则（含强制直连域名，置于最前）
-      4. 修复路由规则的 outbound 引用
-      5. 修复 DNS server 的 detour
-      6. 修复 rule_set 的 download_detour
-      7. 修复空 direct outbound（补充 domain_resolver）
+      3. 对齐 tun HTTP 代理端口到 fixed_port
+      4. 移除顶层 certificate（无 TLS 入站时用不到）
+      5. 删除 geoip-cn 规则集及引用（final=direct 下冗余）
+      6. 添加自定义路由规则（含强制直连域名，置于最前）
+      7. 修复路由规则的 outbound 引用
+      8. 修复 DNS server 的 detour
+      9. 修复 rule_set 的 download_detour
+      10. 修复空 direct outbound（补充 domain_resolver）
+      11. 将 sniff 规则前置（须在最后，确保排在最前）
     """
     config = normalize_inbound_ports(config, fixed_port=fixed_port)
     config = ensure_proxy_inbound(config)
+    config = fix_tun_http_proxy_port(config, fixed_port=fixed_port)
+    config = remove_certificate(config)
+    config = remove_geoip_cn(config)
     config = add_route_rules(config, ruleset_url)
     config = fix_route_outbound_refs(config)
     config = fix_dns_server_detour(config)
     config = fix_rule_set_detour(config)
     config = fix_empty_direct_outbound(config)
+    config = move_sniff_rules_to_front(config)
     return config
