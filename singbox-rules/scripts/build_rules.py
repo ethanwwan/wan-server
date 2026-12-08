@@ -9,16 +9,14 @@
 设计要点：
   - Global：从 v2ray-rules-dat 一手清单采集（proxy-list/gfw），SukkaW 补充；
     用 direct-list 作黑名单，国内域名绝不能进入 Global（final:direct 下会被误代理）。
-  - geosite-cn：从 v2fly/domain-list-community 的 data/geolocation-cn 递归展开
-    include（含 @属性筛选）生成，源头与 v2ray-rules-dat 的 geosite.dat 一致。
+  - geosite-cn：直接采集官方 SagerNet/sing-geosite 的 geosite-cn.srs（binary 格式），
+    口径最纯、更新最勤、sing-box 原生支持，不自造轮子。
   - 任一必需源采集失败则不覆盖旧文件（原子写入）。
 """
 
-import io
 import os
 import sys
 import json
-import tarfile
 from collections import defaultdict
 
 import requests
@@ -32,7 +30,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INPUT_FILE = os.path.join(BASE_DIR, "input", "sources.json")
 OUTPUT_DIR = os.path.join(BASE_DIR, "output")
 OUTPUT_FILE = os.path.join(OUTPUT_DIR, "Global_All.json")
-GEOSITE_CN_FILE = os.path.join(OUTPUT_DIR, "geosite-cn.json")
+GEOSITE_CN_FILE = os.path.join(OUTPUT_DIR, "geosite-cn.srs")
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; wan-server-singbox-rules)"}
 TIMEOUT = 30
@@ -189,115 +187,25 @@ PARSERS = {
 
 
 # ------------------------------------------------------------------
-# domain-list-community include 展开
+# geosite-cn 官方二进制规则集
 # ------------------------------------------------------------------
-def parse_dlc_file(text: str):
-    """解析单个 dlc data 文件，返回 (条目列表, include 列表)。
-
-    条目: (type, value, attrs frozenset)
-    include: (name, filter_attrs frozenset)
-    """
-    entries = []
-    includes = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        head = parts[0]
-        attrs = frozenset(p for p in parts[1:] if p.startswith("@"))
-        if head.startswith("include:"):
-            includes.append((head[8:], attrs))
-        elif head.startswith("domain:"):
-            entries.append(("domain_suffix", head[7:], attrs))
-        elif head.startswith("full:"):
-            entries.append(("domain", head[5:], attrs))
-        elif head.startswith("keyword:"):
-            entries.append(("domain_keyword", head[8:], attrs))
-        elif head.startswith("regexp:"):
-            entries.append(("domain_regex", head[7:], attrs))
-        else:
-            entries.append(("domain_suffix", head, attrs))
-    return entries, includes
+def atomic_write_bytes(data: bytes, path: str) -> None:
+    """二进制原子写入：先写临时文件再替换，避免中途失败留下损坏文件。"""
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+    logger.info(f"写入完成: {path} ({len(data)} bytes)")
 
 
-def _attr_match(attrs: frozenset, filters: frozenset) -> bool:
-    """判断条目属性是否满足 include 的选择性筛选。
-
-    attrs 与 filters 元素均带 @ 前缀（如 '@cn'、'@-ads'）。
-    '@attr'  要求条目带该属性；'@-attr' 要求条目不带该属性。
-    """
-    for f in filters:
-        if f.startswith("@-"):
-            if "@" + f[2:] in attrs:
-                return False
-        elif f not in attrs:
-            return False
-    return True
-
-
-def expand_dlc_category(data_files: dict, category: str) -> dict:
-    """递归展开 dlc 分类，返回 {type: set(value)}。
-
-    data_files: {文件名: 文本}（来自 tarball 的 data/ 目录）
-    category: 分类名（如 geolocation-cn）
-    """
-    out = defaultdict(set)
-    cache = {}
-
-    def load(name):
-        if name not in cache:
-            text = data_files.get(name)
-            cache[name] = parse_dlc_file(text) if text is not None else ([], [])
-        return cache[name]
-
-    def walk(name, filters, stack):
-        if name in stack:  # 防循环 include
-            return
-        entries, includes = load(name)
-        for typ, val, attrs in entries:
-            if _attr_match(attrs, filters):
-                out[typ].add(val)
-        for inc_name, inc_attrs in includes:
-            walk(inc_name, filters | inc_attrs, stack | {name})
-
-    walk(category, frozenset(), frozenset())
-    return dict(out)
-
-
-def load_dlc_data_files(tarball: bytes) -> dict:
-    """从 domain-list-community tarball 中提取 data/ 文件为 {文件名: 文本}。"""
-    files = {}
-    with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as tf:
-        for member in tf.getmembers():
-            if not member.isfile():
-                continue
-            # 匹配 <root>/data/<name>
-            parts = member.name.split("/")
-            if len(parts) >= 3 and parts[1] == "data":
-                name = parts[-1]
-                if name.endswith(".txt") or "." not in name:
-                    f = tf.extractfile(member)
-                    if f:
-                        files[name] = f.read().decode("utf-8", "ignore")
-    return files
-
-
-def collect_geosite_cn(sources: dict) -> dict:
-    """采集 v2fly/domain-list-community，展开 geolocation-cn，输出 source 格式。"""
+def collect_geosite_cn(sources: dict) -> bytes:
+    """采集官方 SagerNet/sing-geosite 的 geosite-cn.srs 二进制规则集。"""
     cfg = sources.get("geosite_cn")
     if not cfg:
         raise RuntimeError("sources.json 缺少 geosite_cn 配置")
-    tarball = fetch_bytes(cfg["urls"])
-    data_files = load_dlc_data_files(tarball)
-    logger.info(f"dlc data 文件数: {len(data_files)}")
-    category = cfg.get("category", "geolocation-cn")
-    rules = expand_dlc_category(data_files, category)
-    out = build_output(rules)
-    counts = {k: len(v) for r in out["rules"] for k, v in r.items()}
-    logger.info("geosite-cn 展开统计: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
-    atomic_write(out, GEOSITE_CN_FILE)
-    return out
+    data = fetch_bytes(cfg["urls"])
+    atomic_write_bytes(data, GEOSITE_CN_FILE)
+    return data
 
 
 # ------------------------------------------------------------------
@@ -404,7 +312,7 @@ def main() -> None:
     logger.info("Global 输出统计: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
     atomic_write(out, OUTPUT_FILE)
 
-    # 2. 从 domain-list-community 生成 geosite-cn（source 格式）
+    # 2. 采集官方 geosite-cn.srs（binary 格式）
     collect_geosite_cn(sources)
 
 

@@ -5,9 +5,6 @@ import sys
 import json
 import tempfile
 import unittest
-import io
-import tarfile
-from collections import defaultdict
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS_DIR = os.path.join(BASE_DIR, "scripts")
@@ -17,15 +14,14 @@ from build_rules import (
     parse_clash_payload,
     parse_surge,
     parse_domainset,
-    parse_dlc_file,
-    _attr_match,
-    expand_dlc_category,
-    load_dlc_data_files,
     build_blacklist,
     filter_blacklist,
     build_output,
     atomic_write,
+    atomic_write_bytes,
     fetch_bytes,
+    collect_geosite_cn,
+    GEOSITE_CN_FILE,
 )
 
 
@@ -98,84 +94,6 @@ class TestParseDomainSet(unittest.TestCase):
         self.assertFalse(any("1.2.3.0" in v for v in r.values()))
 
 
-class TestDlcExpansion(unittest.TestCase):
-    def test_parse_dlc_file(self):
-        text = "\n".join([
-            "# comment",
-            "include:child",
-            "include:other @cn @-ads",
-            "example.com",              # bare -> suffix
-            "domain:sub.example.org",
-            "full:exact.com @ads",
-            "keyword:foo",
-            "regexp:^bar\\.com$",
-        ])
-        entries, includes = parse_dlc_file(text)
-        self.assertEqual(includes, [("child", frozenset()),
-                                     ("other", frozenset({"@cn", "@-ads"}))])
-        types = {e[0] for e in entries}
-        self.assertEqual(types, {"domain_suffix", "domain", "domain_keyword", "domain_regex"})
-        exact_entry = [e for e in entries if e[1] == "exact.com"][0]
-        self.assertIn("@ads", exact_entry[2])
-
-    def test_attr_match(self):
-        self.assertTrue(_attr_match(frozenset({"@cn"}), frozenset({"@cn"})))
-        self.assertFalse(_attr_match(frozenset({"@cn"}), frozenset({"@-cn"})))
-        self.assertTrue(_attr_match(frozenset({"@cn", "@ads"}), frozenset({"@cn", "@-x"})))
-        self.assertFalse(_attr_match(frozenset({"@cn"}), frozenset({"@ads"})))
-
-    def test_expand_with_include_and_filter(self):
-        data = {
-            "root": "\n".join([
-                "include:child",
-                "include:filtered @cn @-ads",
-                "root-cn.com",
-            ]),
-            "child": "\n".join([
-                "child-cn.com",
-                "full:child-exact.com",
-            ]),
-            "filtered": "\n".join([
-                "keep.com @cn",
-                "drop-ads.com @cn @ads",
-                "drop-nocn.com",
-            ]),
-        }
-        out = expand_dlc_category(data, "root")
-        suffix = out["domain_suffix"]
-        self.assertIn("root-cn.com", suffix)
-        self.assertIn("child-cn.com", suffix)
-        self.assertIn("child-exact.com", out["domain"])
-        self.assertIn("keep.com", suffix)
-        self.assertNotIn("drop-ads.com", suffix)   # @-ads 排除
-        self.assertNotIn("drop-nocn.com", suffix)  # @cn 要求未满足
-
-    def test_expand_cycle_guard(self):
-        data = {
-            "a": "include:b\na.com",
-            "b": "include:a\nb.com",
-        }
-        out = expand_dlc_category(data, "a")
-        self.assertIn("a.com", out["domain_suffix"])
-        self.assertIn("b.com", out["domain_suffix"])  # 不无限循环
-
-    def test_load_dlc_data_files_from_tarball(self):
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            for name, content in [("dlc-master/data/geolocation-cn", "baidu.com"),
-                                  ("dlc-master/data/child", "qq.com"),
-                                  ("dlc-master/README.md", "ignored")]:
-                data = content.encode("utf-8")
-                info = tarfile.TarInfo(name)
-                info.size = len(data)
-                tf.addfile(info, io.BytesIO(data))
-        files = load_dlc_data_files(buf.getvalue())
-        self.assertIn("geolocation-cn", files)
-        self.assertIn("child", files)
-        self.assertNotIn("README.md", files)
-        self.assertEqual(files["geolocation-cn"], "baidu.com")
-
-
 class TestBlacklist(unittest.TestCase):
     def test_exact_and_suffix(self):
         exclude = {
@@ -232,6 +150,14 @@ class TestOutput(unittest.TestCase):
                 self.assertEqual(json.load(f)["rules"][0]["domain"], ["x.com"])
             self.assertFalse(os.path.exists(p + ".tmp"))
 
+    def test_atomic_write_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "geosite-cn.srs")
+            atomic_write_bytes(b"SRS" + b"\x00" * 100, p)
+            with open(p, "rb") as f:
+                self.assertEqual(f.read(), b"SRS" + b"\x00" * 100)
+            self.assertFalse(os.path.exists(p + ".tmp"))
+
 
 class TestFetchBytes(unittest.TestCase):
     def test_fetch_bytes_fallback(self):
@@ -248,13 +174,13 @@ class TestFetchBytes(unittest.TestCase):
             calls.append(url)
             if "bad" in url:
                 return R(b"404")
-            return R(b"GOODTARBALLDATA" * 100)
+            return R(b"SRSDATA" * 300)
         import build_rules as mod
         orig = mod.requests.get
         mod.requests.get = fake_get
         try:
             data = mod.fetch_bytes(["http://bad/x", "http://good/x"], min_size=1024)
-            self.assertEqual(data, b"GOODTARBALLDATA" * 100)
+            self.assertEqual(data, b"SRSDATA" * 300)
             self.assertEqual(calls[-1], "http://good/x")
             self.assertIn("http://bad/x", calls)
         finally:
@@ -271,6 +197,36 @@ class TestFetchBytes(unittest.TestCase):
                 mod.fetch_bytes(["http://a/x"], min_size=1024)
         finally:
             mod.requests.get = orig
+
+
+class TestCollectGeositeCn(unittest.TestCase):
+    def test_collect_writes_binary(self):
+        """采集 geosite-cn 应把官方 .srs 原样落盘到 GEOSITE_CN_FILE。"""
+        import build_rules as mod
+        orig_get = mod.requests.get
+        orig_path = mod.GEOSITE_CN_FILE
+        payload = b"SRS" + b"\x01" * 20000
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "geosite-cn.srs")
+            mod.GEOSITE_CN_FILE = target
+            class R:
+                content = payload
+                def raise_for_status(self):
+                    pass
+            mod.requests.get = lambda url, **kwargs: R()
+            try:
+                data = collect_geosite_cn({"geosite_cn": {"urls": ["http://x/geosite-cn.srs"]}})
+                self.assertEqual(data, payload)
+                with open(target, "rb") as f:
+                    self.assertEqual(f.read(), payload)
+                self.assertFalse(os.path.exists(target + ".tmp"))
+            finally:
+                mod.requests.get = orig_get
+                mod.GEOSITE_CN_FILE = orig_path
+
+    def test_collect_requires_config(self):
+        with self.assertRaises(RuntimeError):
+            collect_geosite_cn({})
 
 
 if __name__ == "__main__":

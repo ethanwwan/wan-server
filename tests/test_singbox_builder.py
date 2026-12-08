@@ -145,8 +145,8 @@ class SingboxBuilderTest(unittest.TestCase):
         rs = next(r for r in self.config['route']['rule_set']
                   if r.get('tag') == 'geosite-cn')
         self.assertEqual(rs['url'], GEOSITE_CN_RULESET_URL)
-        # format 从 binary 改为 source（自生成的是 source 格式 JSON）
-        self.assertEqual(rs['format'], 'source')
+        # format 保持 binary（官方 .srs 二进制规则集）
+        self.assertEqual(rs['format'], 'binary')
         self.assertEqual(rs['type'], 'remote')
 
     def test_replace_geosite_cn_url_preserves_other_rulesets(self):

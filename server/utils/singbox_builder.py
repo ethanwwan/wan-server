@@ -245,13 +245,12 @@ def remove_geoip_cn(config: dict) -> dict:
 
 def replace_geosite_cn_url(config: dict) -> dict:
     """
-    把 geosite-cn 规则集替换为自维护地址（source 格式）。
+    把 geosite-cn 规则集的 URL 替换为自维护地址。
 
-    订阅源自带的 geosite-cn.srs 指向第三方 IP（不可靠且为 binary 格式），
-    改为由 singbox-rules 每日从 v2fly/domain-list-community 展开生成、
-    经 jsdelivr 分发的 source 格式 JSON。因此除 URL 外，还需把 format
-    从 binary 改为 source；其余字段（type/http_client）保持不变。
-    若配置中不存在 geosite-cn 规则集则不做任何改动。
+    订阅源自带的 geosite-cn.srs 指向第三方 IP（不可靠），改为由
+    singbox-rules 每日从官方 SagerNet/sing-geosite 采集、
+    经 jsdelivr 分发的地址。仅替换 URL，其他字段（type/format/http_client）
+    保持不变；若配置中不存在 geosite-cn 规则集则不做任何改动。
     """
     route = config.get('route')
     if not isinstance(route, dict):
@@ -264,9 +263,8 @@ def replace_geosite_cn_url(config: dict) -> dict:
             continue
         tag = rs.get('tag')
         tags = tag if isinstance(tag, list) else [tag]
-        if 'geosite-cn' in tags:
+        if 'geosite-cn' in tags and rs.get('url') != GEOSITE_CN_RULESET_URL:
             rs['url'] = GEOSITE_CN_RULESET_URL
-            rs['format'] = 'source'
     return config
 
 

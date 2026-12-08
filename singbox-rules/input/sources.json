@@ -1,5 +1,5 @@
 {
-  "_comment": "sing-box 规则集采集源。每个源含多个互为备用的 URL，按顺序尝试。role=include 采集为代理域名，role=exclude 为黑名单（防止国内域名误入 Global），role=geosite 由独立流程处理。format: domainset=v2ray-rules-dat 文本清单, surge=SukkaW 格式, dlc=domain-list-community tarball。",
+  "_comment": "sing-box 规则集采集源。每个源含多个互为备用的 URL，按顺序尝试。role=include 采集为代理域名，role=exclude 为黑名单（防止国内域名误入 Global），role=binary 直接落盘二进制规则集。format: domainset=v2ray-rules-dat 文本清单, surge=SukkaW 格式, binary=官方二进制规则集。",
   "proxy": {
     "format": "domainset",
     "role": "include",
@@ -38,14 +38,13 @@
     ]
   },
   "geosite_cn": {
-    "_note": "从 v2fly/domain-list-community 的 data/geolocation-cn 递归展开 include 生成，源头与 v2ray-rules-dat 的 geosite.dat 一致。tarball 约 350KB。",
-    "format": "dlc",
-    "role": "geosite",
-    "category": "geolocation-cn",
+    "_note": "官方 SagerNet/sing-geosite 的 rule-set 分支每日生成，geosite-cn.srs 为 binary 格式，与 sing-box rule_set format=binary 匹配。",
+    "format": "binary",
+    "role": "binary",
     "urls": [
-      "https://github.com/v2fly/domain-list-community/archive/refs/heads/master.tar.gz",
-      "https://gh-proxy.org/https://github.com/v2fly/domain-list-community/archive/refs/heads/master.tar.gz",
-      "https://codeload.github.com/v2fly/domain-list-community/tar.gz/refs/heads/master"
+      "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+      "https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
+      "https://gh-proxy.org/https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"
     ]
   }
 }
