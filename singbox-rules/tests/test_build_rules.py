@@ -1,4 +1,4 @@
-"""singbox-rulesets-aggregator 单元测试（不依赖网络）。"""
+"""singbox-rules 构建脚本单元测试（不依赖网络）。"""
 
 import os
 import sys
@@ -11,13 +11,16 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS_DIR = os.path.join(BASE_DIR, "scripts")
 sys.path.insert(0, SCRIPTS_DIR)
 
-from singbox_rulesets_aggregator import (
+from build_rules import (
     parse_clash_payload,
     parse_surge,
     build_blacklist,
     filter_blacklist,
     build_output,
     atomic_write,
+    fetch_binary,
+    atomic_write_bytes,
+    collect_geosite_cn,
 )
 
 
@@ -114,6 +117,96 @@ class TestOutput(unittest.TestCase):
             with open(p, encoding="utf-8") as f:
                 self.assertEqual(json.load(f)["rules"][0]["domain"], ["x.com"])
             self.assertFalse(os.path.exists(p + ".tmp"))
+
+
+class TestBinaryCollection(unittest.TestCase):
+    def test_fetch_binary_fallback(self):
+        """首个 URL 返回过短内容时应回退到第二个。"""
+        class R:
+            def __init__(self, data, ok=True):
+                self.content = data
+                self._ok = ok
+            def raise_for_status(self):
+                if not self._ok:
+                    raise RuntimeError("HTTP error")
+        calls = []
+        def fake_get(url, **kwargs):
+            calls.append(url)
+            if "bad" in url:
+                return R(b"404")
+            return R(b"SRSBINARYDATA" * 100)
+        import build_rules as mod
+        orig = mod.requests.get
+        mod.requests.get = fake_get
+        try:
+            data = mod.fetch_binary(
+                ["http://bad/x.srs", "http://good/x.srs"], min_size=1024)
+            self.assertEqual(data, b"SRSBINARYDATA" * 100)
+            # 首个 URL 因内容过短被重试后回退，最终成功落在 good URL
+            self.assertEqual(calls[-1], "http://good/x.srs")
+            self.assertIn("http://bad/x.srs", calls)
+        finally:
+            mod.requests.get = orig
+
+    def test_fetch_binary_all_fail(self):
+        import build_rules as mod
+        orig = mod.requests.get
+        def fake_get(url, **kwargs):
+            raise RuntimeError("network down")
+        mod.requests.get = fake_get
+        try:
+            with self.assertRaises(RuntimeError):
+                mod.fetch_binary(["http://a/x.srs"], min_size=1024)
+        finally:
+            mod.requests.get = orig
+
+    def test_atomic_write_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "geosite-cn.srs")
+            atomic_write_bytes(b"\x00\x01SRS", p)
+            self.assertEqual(open(p, "rb").read(), b"\x00\x01SRS")
+            self.assertFalse(os.path.exists(p + ".tmp"))
+
+    def test_collect_geosite_cn_writes_output(self):
+        """collect_geosite_cn 应把下载内容写到 GEOSITE_CN_FILE。"""
+        payload = b"SRS" * 500
+        import build_rules as mod
+        orig_fetch = mod.fetch_binary
+        orig_path = mod.GEOSITE_CN_FILE
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "geosite-cn.srs")
+            mod.fetch_binary = lambda urls: payload
+            mod.GEOSITE_CN_FILE = target
+            try:
+                got = collect_geosite_cn({
+                    "geosite_cn": {"role": "binary", "urls": ["http://x"]}})
+                self.assertEqual(got, payload)
+                self.assertEqual(open(target, "rb").read(), payload)
+            finally:
+                mod.fetch_binary = orig_fetch
+                mod.GEOSITE_CN_FILE = orig_path
+
+    def test_build_global_rules_skips_binary_source(self):
+        """build_global_rules 不应把 role=binary 的源当文本解析。"""
+        import build_rules as mod
+        orig = mod.fetch_text
+        seen = []
+        def fake_fetch(urls):
+            seen.extend(urls)
+            return "- +.example.com"
+        mod.fetch_text = fake_fetch
+        try:
+            mod.build_global_rules({
+                "a": {"role": "include", "format": "clash", "urls": ["http://a"]},
+                "geosite_cn": {"role": "binary", "format": "binary",
+                               "urls": ["http://srs"]},
+                "direct": {"role": "exclude", "format": "clash", "urls": ["http://d"]},
+            })
+            self.assertNotIn("http://srs", seen)
+            self.assertIn("http://a", seen)
+            self.assertIn("http://d", seen)
+        finally:
+            mod.fetch_text = orig
 
 
 if __name__ == "__main__":

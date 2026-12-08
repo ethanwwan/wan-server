@@ -1,14 +1,16 @@
-"""采集多个上游规则源，聚合为自维护的 sing-box Global 规则集。
+"""采集多个上游规则源，生成自维护的 sing-box 规则集。
 
-结构参考 tvbox-aggregator：
+目录结构：
   - input/sources.json  采集源配置（一源多 URL 互为备用）
   - scripts/本文件      采集 + 解析 + 归一化 + 黑名单过滤 + 输出
-  - output/Global_All.json  生成物（sing-box source format）
+  - output/Global_All.json  生成物（sing-box source format，域名白名单）
+  - output/geosite-cn.srs   生成物（sing-box binary rule_set，官方 SagerNet/sing-geosite）
 
 设计要点：
   - 国内域名绝不能进入 Global，否则 final:direct 下会被误代理。
     用 Loyalsoldier/direct.txt 作为黑名单，冲突时直连优先。
-  - 任一必需 include 源采集失败则不覆盖旧文件（原子写入）。
+  - geosite-cn.srs 来自官方 sing-geosite 的 rule-set 分支，二进制直接落盘。
+  - 任一必需源采集失败则不覆盖旧文件（原子写入）。
 """
 
 import os
@@ -27,8 +29,9 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INPUT_FILE = os.path.join(BASE_DIR, "input", "sources.json")
 OUTPUT_DIR = os.path.join(BASE_DIR, "output")
 OUTPUT_FILE = os.path.join(OUTPUT_DIR, "Global_All.json")
+GEOSITE_CN_FILE = os.path.join(OUTPUT_DIR, "geosite-cn.srs")
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; wan-server-rulesets-aggregator)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; wan-server-singbox-rules)"}
 TIMEOUT = 25
 RETRIES = 2
 
@@ -136,6 +139,50 @@ def fetch_text(urls: list) -> str:
     raise RuntimeError(f"所有 URL 均失败: {urls} | 最后错误: {last_err}")
 
 
+def fetch_binary(urls: list, min_size: int = 1024) -> bytes:
+    """按顺序尝试 URL，返回第一个成功且长度合理的二进制内容；全失败抛异常。
+
+    用于下载 .srs 等二进制规则集。min_size 防止把 404 页面当成功内容落盘。
+    """
+    last_err = None
+    for url in urls:
+        for attempt in range(RETRIES + 1):
+            try:
+                resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+                resp.raise_for_status()
+                data = resp.content
+                if len(data) < min_size:
+                    raise ValueError(f"内容过短: {len(data)} bytes")
+                logger.info(f"采集成功: {url} ({len(data)} bytes)")
+                return data
+            except Exception as e:
+                last_err = e
+                if attempt < RETRIES:
+                    continue
+                logger.warning(f"采集失败: {url} -> {type(e).__name__}: {e}")
+                break
+    raise RuntimeError(f"所有 URL 均失败: {urls} | 最后错误: {last_err}")
+
+
+def atomic_write_bytes(data: bytes, path: str) -> None:
+    """二进制原子写入：先写临时文件再替换，避免中途失败留下损坏文件。"""
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+    logger.info(f"写入完成: {path} ({len(data)} bytes)")
+
+
+def collect_geosite_cn(sources: dict) -> bytes:
+    """采集官方 geosite-cn.srs 二进制规则集。"""
+    cfg = sources.get("geosite_cn")
+    if not cfg:
+        raise RuntimeError("sources.json 缺少 geosite_cn 配置")
+    data = fetch_binary(cfg["urls"])
+    atomic_write_bytes(data, GEOSITE_CN_FILE)
+    return data
+
+
 def load_sources(path: str = INPUT_FILE) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
@@ -208,13 +255,16 @@ def atomic_write(obj: dict, path: str = OUTPUT_FILE) -> None:
     logger.info(f"写入完成: {path}")
 
 
-def aggregate(sources: dict) -> dict:
-    """完整聚合流程，返回输出对象。"""
+def build_global_rules(sources: dict) -> dict:
+    """聚合文本源为 Global 域名白名单，返回输出对象。"""
     include = defaultdict(set)
     exclude = defaultdict(set)
 
     for name, cfg in sources.items():
         if name.startswith("_") or not isinstance(cfg, dict):
+            continue
+        if cfg.get("role") == "binary":
+            # 二进制规则集（如 geosite-cn.srs）由 main 单独处理
             continue
         text = fetch_text(cfg["urls"])
         fmt = cfg.get("format", "clash")
@@ -239,10 +289,15 @@ def aggregate(sources: dict) -> dict:
 
 def main() -> None:
     sources = load_sources()
-    out = aggregate(sources)
+
+    # 1. 聚合域名白名单 Global_All.json
+    out = build_global_rules(sources)
     counts = {k: len(v) for r in out["rules"] for k, v in r.items()}
-    logger.info("输出统计: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+    logger.info("Global 输出统计: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
     atomic_write(out)
+
+    # 2. 采集官方 geosite-cn.srs（二进制）
+    collect_geosite_cn(sources)
 
 
 if __name__ == "__main__":

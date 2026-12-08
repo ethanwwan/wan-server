@@ -43,6 +43,13 @@ PROBE_CONCURRENCY = 16           # 探测并发数上限
 # DNS 解析降级目标
 FALLBACK_DNS_SERVERS = ['8.8.8.8', '1.1.1.1', '223.5.5.5', '9.9.9.9']
 
+# 自维护规则集地址（由 singbox-rules 每日采集更新）
+# geosite-cn.srs 源自官方 SagerNet/sing-geosite，经 jsdelivr 分发
+GEOSITE_CN_RULESET_URL = (
+    'https://cdn.jsdelivr.net/gh/ethanwwan/wan-server@main/'
+    'singbox-rules/output/geosite-cn.srs'
+)
+
 
 # ============================================================
 # 特殊域名（sing-box 规则使用）

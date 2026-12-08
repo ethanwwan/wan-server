@@ -13,7 +13,9 @@ from server.utils.singbox_builder import (
     process,
     remove_certificate,
     remove_geoip_cn,
+    replace_geosite_cn_url,
 )
+from server.utils.constants import GEOSITE_CN_RULESET_URL
 
 RULESET_URL = "https://example.com/Global_All.json"
 
@@ -138,6 +140,35 @@ class SingboxBuilderTest(unittest.TestCase):
         self.assertFalse(any(r.get('rule_set') == ['geoip-cn']
                              for r in cfg['dns']['rules']))
 
+    def test_replace_geosite_cn_url(self):
+        replace_geosite_cn_url(self.config)
+        rs = next(r for r in self.config['route']['rule_set']
+                  if r.get('tag') == 'geosite-cn')
+        self.assertEqual(rs['url'], GEOSITE_CN_RULESET_URL)
+        # 其他字段保持不变
+        self.assertEqual(rs['format'], 'binary')
+        self.assertEqual(rs['type'], 'remote')
+
+    def test_replace_geosite_cn_url_preserves_other_rulesets(self):
+        before = copy.deepcopy(self.config['route']['rule_set'])
+        replace_geosite_cn_url(self.config)
+        # geoip-cn 的 URL 不应被改动
+        rs_geoip = next(r for r in self.config['route']['rule_set']
+                        if r.get('tag') == 'geoip-cn')
+        rs_geoip_before = next(r for r in before if r.get('tag') == 'geoip-cn')
+        self.assertEqual(rs_geoip['url'], rs_geoip_before['url'])
+
+    def test_replace_geosite_cn_url_idempotent(self):
+        replace_geosite_cn_url(self.config)
+        first = copy.deepcopy(self.config['route']['rule_set'])
+        replace_geosite_cn_url(self.config)
+        self.assertEqual(self.config['route']['rule_set'], first)
+
+    def test_replace_geosite_cn_url_no_ruleset(self):
+        cfg = {"route": {"rules": []}}
+        replace_geosite_cn_url(cfg)  # 不应抛异常
+        self.assertEqual(cfg, {"route": {"rules": []}})
+
     def test_move_sniff_rules_to_front(self):
         move_sniff_rules_to_front(self.config)
         rules = self.config['route']['rules']
@@ -164,6 +195,10 @@ class SingboxBuilderTest(unittest.TestCase):
             'geoip-cn',
             [rs.get('tag') for rs in result['route']['rule_set']],
         )
+        # geosite-cn URL 指向自维护地址
+        rs_cn = next(r for r in result['route']['rule_set']
+                     if r.get('tag') == 'geosite-cn')
+        self.assertEqual(rs_cn['url'], GEOSITE_CN_RULESET_URL)
 
         # 既有行为不变
         self.assertEqual(result['route']['final'], 'direct')

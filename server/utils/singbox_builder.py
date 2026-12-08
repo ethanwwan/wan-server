@@ -6,6 +6,7 @@ sing-box 配置处理器
   - inbound 端口标准化与 tun HTTP 代理端口对齐
   - 顶层 certificate 清理（无 TLS 入站时冗余）
   - geoip-cn 规则集清理（final=direct 下冗余）
+  - geosite-cn 规则集 URL 替换为自维护地址
   - 路由规则添加与 sniff 前置
   - DNS server detour 修复
   - 综合处理入口
@@ -18,6 +19,7 @@ from .constants import (
     MAX_WORKERS,
     SPECIAL_DOMAIN_SUFFIXES, SPECIAL_EXACT_DOMAINS,
     FORCE_DIRECT_DOMAINS,
+    GEOSITE_CN_RULESET_URL,
 )
 from .dns_resolver import resolve
 from .geo_locator import get_ip_country, infer_from_server
@@ -238,6 +240,31 @@ def remove_geoip_cn(config: dict) -> dict:
     if isinstance(dns, dict):
         dns['rules'] = _strip_refs(dns.get('rules'))
 
+    return config
+
+
+def replace_geosite_cn_url(config: dict) -> dict:
+    """
+    把 geosite-cn 规则集的 URL 替换为自维护地址。
+
+    订阅源自带的 geosite-cn.srs 指向第三方 IP（不可靠），改为由
+    singbox-rules 每日从官方 SagerNet/sing-geosite 采集、
+    经 jsdelivr 分发的地址。仅替换 URL，其他字段（type/format/http_client）
+    保持不变；若配置中不存在 geosite-cn 规则集则不做任何改动。
+    """
+    route = config.get('route')
+    if not isinstance(route, dict):
+        return config
+    rule_sets = route.get('rule_set')
+    if not isinstance(rule_sets, list):
+        return config
+    for rs in rule_sets:
+        if not isinstance(rs, dict):
+            continue
+        tag = rs.get('tag')
+        tags = tag if isinstance(tag, list) else [tag]
+        if 'geosite-cn' in tags and rs.get('url') != GEOSITE_CN_RULESET_URL:
+            rs['url'] = GEOSITE_CN_RULESET_URL
     return config
 
 
@@ -520,18 +547,20 @@ def process(config: dict, ruleset_url: str,
       3. 对齐 tun HTTP 代理端口到 fixed_port
       4. 移除顶层 certificate（无 TLS 入站时用不到）
       5. 删除 geoip-cn 规则集及引用（final=direct 下冗余）
-      6. 添加自定义路由规则（含强制直连域名，置于最前）
-      7. 修复路由规则的 outbound 引用
-      8. 修复 DNS server 的 detour
-      9. 修复 rule_set 的 download_detour
-      10. 修复空 direct outbound（补充 domain_resolver）
-      11. 将 sniff 规则前置（须在最后，确保排在最前）
+      6. 替换 geosite-cn 规则集 URL 为自维护地址
+      7. 添加自定义路由规则（含强制直连域名，置于最前）
+      8. 修复路由规则的 outbound 引用
+      9. 修复 DNS server 的 detour
+      10. 修复 rule_set 的 download_detour
+      11. 修复空 direct outbound（补充 domain_resolver）
+      12. 将 sniff 规则前置（须在最后，确保排在最前）
     """
     config = normalize_inbound_ports(config, fixed_port=fixed_port)
     config = ensure_proxy_inbound(config)
     config = fix_tun_http_proxy_port(config, fixed_port=fixed_port)
     config = remove_certificate(config)
     config = remove_geoip_cn(config)
+    config = replace_geosite_cn_url(config)
     config = add_route_rules(config, ruleset_url)
     config = fix_route_outbound_refs(config)
     config = fix_dns_server_detour(config)
