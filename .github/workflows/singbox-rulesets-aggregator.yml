@@ -1,0 +1,65 @@
+name: Singbox Rulesets Aggregator
+
+on:
+  schedule:
+    # UTC 17:00 = 北京时间次日 01:00，每天凌晨更新 Global 规则集
+    - cron: '0 17 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  aggregate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 执行 Global 规则集聚合
+        run: |
+          python singbox-rulesets-aggregator/scripts/singbox_rulesets_aggregator.py
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+
+      - name: 校验输出
+        run: |
+          python - <<'PY'
+          import json
+          p = 'singbox-rulesets-aggregator/output/Global_All.json'
+          obj = json.load(open(p, encoding='utf-8'))
+          assert obj.get('version') == 1, 'version 错误'
+          fields = {k for r in obj['rules'] for k in r}
+          assert 'domain_suffix' in fields, '缺少 domain_suffix'
+          total = sum(len(v) for r in obj['rules'] for v in r.values())
+          assert total > 10000, f'规则数异常偏少: {total}'
+          blob = json.dumps(obj)
+          for d in ('github.com', 'githubusercontent.com'):
+              assert d in blob, f'缺少关键域名: {d}'
+          print(f'校验通过: {total} 条规则')
+          PY
+
+      - name: 提交并推送更改
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add -f singbox-rulesets-aggregator/output/Global_All.json
+          if git diff --staged --quiet; then
+            echo "没有更改，跳过提交"
+          else
+            git commit -m "chore: 自动更新 singbox Global 规则集 $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')"
+            git pull --rebase origin main
+            git push
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

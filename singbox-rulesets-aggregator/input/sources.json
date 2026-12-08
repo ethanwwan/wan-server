@@ -1,0 +1,39 @@
+{
+  "_comment": "Global 规则集采集源。每个源含多个互为备用的 URL，按顺序尝试。role=include 采集为代理域名，role=exclude 作为黑名单剔除（防止国内域名误入 Global）。format: clash=Loyalsoldier payload 格式, surge=SukkaW 格式。",
+  "proxy": {
+    "format": "clash",
+    "role": "include",
+    "urls": [
+      "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt",
+      "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt",
+      "https://gh-proxy.org/https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt"
+    ]
+  },
+  "gfw": {
+    "format": "clash",
+    "role": "include",
+    "urls": [
+      "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/gfw.txt",
+      "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/gfw.txt",
+      "https://gh-proxy.org/https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/gfw.txt"
+    ]
+  },
+  "global": {
+    "format": "surge",
+    "role": "include",
+    "urls": [
+      "https://raw.githubusercontent.com/SukkaW/Surge/master/Source/non_ip/global.conf",
+      "https://cdn.jsdelivr.net/gh/SukkaW/Surge@master/Source/non_ip/global.conf",
+      "https://gh-proxy.org/https://raw.githubusercontent.com/SukkaW/Surge/master/Source/non_ip/global.conf"
+    ]
+  },
+  "direct": {
+    "format": "clash",
+    "role": "exclude",
+    "urls": [
+      "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt",
+      "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt",
+      "https://gh-proxy.org/https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt"
+    ]
+  }
+}

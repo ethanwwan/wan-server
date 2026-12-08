@@ -1,0 +1,249 @@
+"""采集多个上游规则源，聚合为自维护的 sing-box Global 规则集。
+
+结构参考 tvbox-aggregator：
+  - input/sources.json  采集源配置（一源多 URL 互为备用）
+  - scripts/本文件      采集 + 解析 + 归一化 + 黑名单过滤 + 输出
+  - output/Global_All.json  生成物（sing-box source format）
+
+设计要点：
+  - 国内域名绝不能进入 Global，否则 final:direct 下会被误代理。
+    用 Loyalsoldier/direct.txt 作为黑名单，冲突时直连优先。
+  - 任一必需 include 源采集失败则不覆盖旧文件（原子写入）。
+"""
+
+import os
+import sys
+import json
+from collections import defaultdict
+
+import requests
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
+
+from logger import get_logger
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+INPUT_FILE = os.path.join(BASE_DIR, "input", "sources.json")
+OUTPUT_DIR = os.path.join(BASE_DIR, "output")
+OUTPUT_FILE = os.path.join(OUTPUT_DIR, "Global_All.json")
+
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; wan-server-rulesets-aggregator)"}
+TIMEOUT = 25
+RETRIES = 2
+
+logger = get_logger("SB-RULES")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+
+# ------------------------------------------------------------------
+# 解析
+# ------------------------------------------------------------------
+def _clean(entry: str) -> str:
+    """去掉 payload 条目的引号与空白。"""
+    return entry.strip().strip("'\"").strip()
+
+
+def parse_clash_payload(text: str) -> dict:
+    """解析 Clash YAML payload 列表（Loyalsoldier *.txt）。
+
+    '+.domain' / '.domain' / '||domain'  -> domain_suffix
+    'full:domain' / 'domain:domain'     -> domain
+    纯 'domain'                          -> domain
+    注释、空行、非域名条目（含 / 的 IP-CIDR 等）忽略。
+    """
+    result = defaultdict(set)
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or not line.startswith("- "):
+            continue
+        entry = _clean(line[2:])
+        if not entry:
+            continue
+        low = entry.lower()
+        if low.startswith("+."):
+            result["domain_suffix"].add(entry[2:].lower())
+        elif low.startswith("."):
+            result["domain_suffix"].add(entry[1:].lower())
+        elif low.startswith("||"):
+            result["domain_suffix"].add(entry[2:].lower())
+        elif low.startswith("full:"):
+            result["domain"].add(entry[5:].lower())
+        elif low.startswith("domain:"):
+            result["domain"].add(entry[7:].lower())
+        elif low.startswith("domain_suffix:"):
+            result["domain_suffix"].add(entry[14:].lower())
+        elif low.startswith("domain_keyword:"):
+            result["domain_keyword"].add(entry[15:].lower())
+        elif "/" in entry or ":" in entry:
+            # IP-CIDR / IP-CIDR6 或带端口等非域名项，跳过
+            continue
+        else:
+            result["domain"].add(low)
+    return dict(result)
+
+
+def parse_surge(text: str) -> dict:
+    """解析 Surge 规则（SukkaW global.conf）。
+
+    DOMAIN-SUFFIX,x -> domain_suffix
+    DOMAIN-KEYWORD,x -> domain_keyword
+    DOMAIN,x        -> domain
+    IP-CIDR* 及其余类型忽略。
+    """
+    result = defaultdict(set)
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "," not in line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        typ = parts[0].upper()
+        val = parts[1] if len(parts) > 1 else ""
+        if not val:
+            continue
+        if typ == "DOMAIN-SUFFIX":
+            result["domain_suffix"].add(val.lower().lstrip("."))
+        elif typ == "DOMAIN-KEYWORD":
+            result["domain_keyword"].add(val.lower())
+        elif typ == "DOMAIN":
+            result["domain"].add(val.lower())
+        # IP-CIDR / IP-CIDR6 / USER-AGENT 等忽略
+    return dict(result)
+
+
+# ------------------------------------------------------------------
+# 采集
+# ------------------------------------------------------------------
+def fetch_text(urls: list) -> str:
+    """按顺序尝试 URL，返回第一个成功且非空的文本；全失败抛异常。"""
+    last_err = None
+    for url in urls:
+        for attempt in range(RETRIES + 1):
+            try:
+                resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+                resp.raise_for_status()
+                text = resp.text
+                if not text.strip():
+                    raise ValueError("空内容")
+                logger.info(f"采集成功: {url} ({len(text)} bytes)")
+                return text
+            except Exception as e:
+                last_err = e
+                if attempt < RETRIES:
+                    continue
+                logger.warning(f"采集失败: {url} -> {type(e).__name__}: {e}")
+                break
+    raise RuntimeError(f"所有 URL 均失败: {urls} | 最后错误: {last_err}")
+
+
+def load_sources(path: str = INPUT_FILE) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+# ------------------------------------------------------------------
+# 黑名单过滤
+# ------------------------------------------------------------------
+def build_blacklist(exclude_rules: dict) -> tuple:
+    """从 exclude 源构造 (精确域名集合, 后缀集合)。"""
+    exact = set(exclude_rules.get("domain", set()))
+    suffix = set(exclude_rules.get("domain_suffix", set()))
+    return exact, suffix
+
+
+def _blocked(domain: str, exact: set, suffix: set) -> bool:
+    """判断域名是否命中黑名单。
+
+    逐层检查域名自身及其所有父域是否在 exact/suffix 集合中，
+    避免对每个域名遍历十万级后缀集合（O(层数) 而非 O(N)）。
+    """
+    d = domain.lower().rstrip(".")
+    labels = d.split(".")
+    for i in range(len(labels)):
+        parent = ".".join(labels[i:])
+        if parent in exact or parent in suffix:
+            return True
+    return False
+
+
+def filter_blacklist(include_rules: dict, exact: set, suffix: set) -> tuple:
+    """返回 (过滤后的规则 dict, 被剔除数量)。"""
+    filtered = {}
+    removed = 0
+    for kind, values in include_rules.items():
+        kept = set()
+        for v in values:
+            v = v.lower().rstrip(".")
+            if not v:
+                continue
+            if _blocked(v, exact, suffix):
+                removed += 1
+                continue
+            kept.add(v)
+        filtered[kind] = kept
+    return filtered, removed
+
+
+# ------------------------------------------------------------------
+# 输出
+# ------------------------------------------------------------------
+def build_output(merged: dict) -> dict:
+    """构造 sing-box source format，固定四类字段顺序。"""
+    rules = []
+    for kind in ("domain", "domain_suffix", "domain_keyword", "ip_cidr"):
+        values = sorted(merged.get(kind, set()))
+        if values:
+            rules.append({kind: values})
+    return {"version": 1, "rules": rules}
+
+
+def atomic_write(obj: dict, path: str = OUTPUT_FILE) -> None:
+    """先写临时文件并校验 JSON，再原子替换，避免中途失败留下损坏文件。"""
+    text = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+    json.loads(text)  # 自检
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+    logger.info(f"写入完成: {path}")
+
+
+def aggregate(sources: dict) -> dict:
+    """完整聚合流程，返回输出对象。"""
+    include = defaultdict(set)
+    exclude = defaultdict(set)
+
+    for name, cfg in sources.items():
+        if name.startswith("_") or not isinstance(cfg, dict):
+            continue
+        text = fetch_text(cfg["urls"])
+        fmt = cfg.get("format", "clash")
+        if fmt == "surge":
+            parsed = parse_surge(text)
+        else:
+            parsed = parse_clash_payload(text)
+        target = exclude if cfg.get("role") == "exclude" else include
+        for kind, values in parsed.items():
+            target[kind].update(values)
+        logger.info(f"  {name}: " + ", ".join(f"{k}={len(v)}" for k, v in parsed.items()))
+
+    exact, suffix = build_blacklist(exclude)
+    logger.info(f"黑名单: 精确={len(exact)} 后缀={len(suffix)}")
+
+    merged, removed = filter_blacklist(include, exact, suffix)
+    logger.info(f"黑名单剔除 {removed} 条")
+
+    out = build_output(merged)
+    return out
+
+
+def main() -> None:
+    sources = load_sources()
+    out = aggregate(sources)
+    counts = {k: len(v) for r in out["rules"] for k, v in r.items()}
+    logger.info("输出统计: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+    atomic_write(out)
+
+
+if __name__ == "__main__":
+    main()
