@@ -1,24 +1,25 @@
 {
-  "_comment": "sing-box 规则集采集源。每个源含多个互为备用的 URL，按顺序尝试。role=include 采集为代理域名，role=exclude 作为黑名单剔除（防止国内域名误入 Global），role=binary 直接落盘二进制规则集。format: clash=Loyalsoldier payload 格式, surge=SukkaW 格式。",
+  "_comment": "sing-box 规则集采集源。每个源含多个互为备用的 URL，按顺序尝试。role=include 采集为代理域名，role=exclude 为黑名单（防止国内域名误入 Global），role=geosite 由独立流程处理。format: domainset=v2ray-rules-dat 文本清单, surge=SukkaW 格式, dlc=domain-list-community tarball。",
   "proxy": {
-    "format": "clash",
+    "format": "domainset",
     "role": "include",
     "urls": [
-      "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt",
-      "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt",
-      "https://gh-proxy.org/https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt"
+      "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/proxy-list.txt",
+      "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/proxy-list.txt",
+      "https://gh-proxy.org/https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/proxy-list.txt"
     ]
   },
   "gfw": {
-    "format": "clash",
+    "format": "domainset",
     "role": "include",
     "urls": [
-      "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/gfw.txt",
-      "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/gfw.txt",
-      "https://gh-proxy.org/https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/gfw.txt"
+      "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/gfw.txt",
+      "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/gfw.txt",
+      "https://gh-proxy.org/https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/gfw.txt"
     ]
   },
   "global": {
+    "_note": "SukkaW 精选海外域名，补充 proxy-list 未收录的站点（代码站/小众服务）。",
     "format": "surge",
     "role": "include",
     "urls": [
@@ -28,22 +29,23 @@
     ]
   },
   "direct": {
-    "format": "clash",
+    "format": "domainset",
     "role": "exclude",
     "urls": [
-      "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt",
-      "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt",
-      "https://gh-proxy.org/https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt"
+      "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/direct-list.txt",
+      "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/direct-list.txt",
+      "https://gh-proxy.org/https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/direct-list.txt"
     ]
   },
   "geosite_cn": {
-    "_note": "官方 SagerNet/sing-geosite 的 rule-set 分支每日生成，geosite-cn.srs 为 binary 格式，与 sing-box rule_set format=binary 匹配。",
-    "format": "binary",
-    "role": "binary",
+    "_note": "从 v2fly/domain-list-community 的 data/geolocation-cn 递归展开 include 生成，源头与 v2ray-rules-dat 的 geosite.dat 一致。tarball 约 350KB。",
+    "format": "dlc",
+    "role": "geosite",
+    "category": "geolocation-cn",
     "urls": [
-      "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-      "https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
-      "https://gh-proxy.org/https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"
+      "https://github.com/v2fly/domain-list-community/archive/refs/heads/master.tar.gz",
+      "https://gh-proxy.org/https://github.com/v2fly/domain-list-community/archive/refs/heads/master.tar.gz",
+      "https://codeload.github.com/v2fly/domain-list-community/tar.gz/refs/heads/master"
     ]
   }
 }

@@ -5,6 +5,8 @@ import sys
 import json
 import tempfile
 import unittest
+import io
+import tarfile
 from collections import defaultdict
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -14,13 +16,16 @@ sys.path.insert(0, SCRIPTS_DIR)
 from build_rules import (
     parse_clash_payload,
     parse_surge,
+    parse_domainset,
+    parse_dlc_file,
+    _attr_match,
+    expand_dlc_category,
+    load_dlc_data_files,
     build_blacklist,
     filter_blacklist,
     build_output,
     atomic_write,
-    fetch_binary,
-    atomic_write_bytes,
-    collect_geosite_cn,
+    fetch_bytes,
 )
 
 
@@ -35,12 +40,14 @@ class TestParseClashPayload(unittest.TestCase):
             "- full:example.org",
             "- domain:foo.bar",
             "- plain.com",
+            "- regexp:^odd[1-7]\\.example\\.org$",
             "- 1.2.3.0/24",
             "- 'quoted.net'",
         ])
         r = parse_clash_payload(text)
         self.assertEqual(r["domain_suffix"], {"github.com", "gitlab.com", "google.com"})
         self.assertEqual(r["domain"], {"example.org", "foo.bar", "plain.com", "quoted.net"})
+        self.assertIn("^odd[1-7]\\.example\\.org$", r["domain_regex"])
 
     def test_ignores_non_domain_and_ip(self):
         r = parse_clash_payload("- IP-CIDR,8.8.8.8/32\n- 2001:db8::/32\n- ::1")
@@ -53,6 +60,7 @@ class TestParseSurge(unittest.TestCase):
             "DOMAIN-SUFFIX,github.com",
             "DOMAIN,example.org",
             "DOMAIN-KEYWORD,gitlab",
+            "DOMAIN-REGEX,^foo\\.com$",
             "IP-CIDR,1.2.3.0/24",
             "USER-AGENT,WeChat",
             "# comment",
@@ -61,6 +69,111 @@ class TestParseSurge(unittest.TestCase):
         self.assertEqual(r["domain_suffix"], {"github.com"})
         self.assertEqual(r["domain"], {"example.org"})
         self.assertEqual(r["domain_keyword"], {"gitlab"})
+        self.assertIn("^foo\\.com$", r["domain_regex"])
+
+
+class TestParseDomainSet(unittest.TestCase):
+    def test_v2ray_rules_dat_format(self):
+        text = "\n".join([
+            "# comment",
+            "000webhost.com",       # 裸域名 -> suffix
+            "+adobe.com",           # +前缀 -> suffix
+            ".example.org",         # .前缀 -> suffix
+            "full:exact.com",       # 精确
+            "domain:also-exact.com",
+            "keyword:gitlab",
+            "regexp:^odd[1-7]\\.buzz$",
+            "1.2.3.0/24",           # IP 忽略
+            "full:quoted.com # 行内注释",
+        ])
+        r = parse_domainset(text)
+        self.assertIn("000webhost.com", r["domain_suffix"])
+        self.assertIn("adobe.com", r["domain_suffix"])
+        self.assertIn("example.org", r["domain_suffix"])
+        self.assertIn("exact.com", r["domain"])
+        self.assertIn("also-exact.com", r["domain"])
+        self.assertIn("gitlab", r["domain_keyword"])
+        self.assertIn("^odd[1-7]\\.buzz$", r["domain_regex"])
+        self.assertIn("quoted.com", r["domain"])
+        self.assertFalse(any("1.2.3.0" in v for v in r.values()))
+
+
+class TestDlcExpansion(unittest.TestCase):
+    def test_parse_dlc_file(self):
+        text = "\n".join([
+            "# comment",
+            "include:child",
+            "include:other @cn @-ads",
+            "example.com",              # bare -> suffix
+            "domain:sub.example.org",
+            "full:exact.com @ads",
+            "keyword:foo",
+            "regexp:^bar\\.com$",
+        ])
+        entries, includes = parse_dlc_file(text)
+        self.assertEqual(includes, [("child", frozenset()),
+                                     ("other", frozenset({"@cn", "@-ads"}))])
+        types = {e[0] for e in entries}
+        self.assertEqual(types, {"domain_suffix", "domain", "domain_keyword", "domain_regex"})
+        exact_entry = [e for e in entries if e[1] == "exact.com"][0]
+        self.assertIn("@ads", exact_entry[2])
+
+    def test_attr_match(self):
+        self.assertTrue(_attr_match(frozenset({"@cn"}), frozenset({"@cn"})))
+        self.assertFalse(_attr_match(frozenset({"@cn"}), frozenset({"@-cn"})))
+        self.assertTrue(_attr_match(frozenset({"@cn", "@ads"}), frozenset({"@cn", "@-x"})))
+        self.assertFalse(_attr_match(frozenset({"@cn"}), frozenset({"@ads"})))
+
+    def test_expand_with_include_and_filter(self):
+        data = {
+            "root": "\n".join([
+                "include:child",
+                "include:filtered @cn @-ads",
+                "root-cn.com",
+            ]),
+            "child": "\n".join([
+                "child-cn.com",
+                "full:child-exact.com",
+            ]),
+            "filtered": "\n".join([
+                "keep.com @cn",
+                "drop-ads.com @cn @ads",
+                "drop-nocn.com",
+            ]),
+        }
+        out = expand_dlc_category(data, "root")
+        suffix = out["domain_suffix"]
+        self.assertIn("root-cn.com", suffix)
+        self.assertIn("child-cn.com", suffix)
+        self.assertIn("child-exact.com", out["domain"])
+        self.assertIn("keep.com", suffix)
+        self.assertNotIn("drop-ads.com", suffix)   # @-ads 排除
+        self.assertNotIn("drop-nocn.com", suffix)  # @cn 要求未满足
+
+    def test_expand_cycle_guard(self):
+        data = {
+            "a": "include:b\na.com",
+            "b": "include:a\nb.com",
+        }
+        out = expand_dlc_category(data, "a")
+        self.assertIn("a.com", out["domain_suffix"])
+        self.assertIn("b.com", out["domain_suffix"])  # 不无限循环
+
+    def test_load_dlc_data_files_from_tarball(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, content in [("dlc-master/data/geolocation-cn", "baidu.com"),
+                                  ("dlc-master/data/child", "qq.com"),
+                                  ("dlc-master/README.md", "ignored")]:
+                data = content.encode("utf-8")
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        files = load_dlc_data_files(buf.getvalue())
+        self.assertIn("geolocation-cn", files)
+        self.assertIn("child", files)
+        self.assertNotIn("README.md", files)
+        self.assertEqual(files["geolocation-cn"], "baidu.com")
 
 
 class TestBlacklist(unittest.TestCase):
@@ -70,11 +183,13 @@ class TestBlacklist(unittest.TestCase):
             "domain_suffix": {"qq.com", "taobao.com"},
         }
         exact, suffix = build_blacklist(exclude)
-        self.assertTrue(filter_blacklist(
-            {"domain": {"baidu.com", "github.com", "a.qq.com", "mail.taobao.com"},
-             "domain_suffix": {"qq.com", "github.com", "jd.com"}},
-            exact, suffix,
-        )[0] == {"domain": {"github.com"}, "domain_suffix": {"github.com", "jd.com"}})
+        self.assertEqual(
+            filter_blacklist(
+                {"domain": {"baidu.com", "github.com", "a.qq.com", "mail.taobao.com"},
+                 "domain_suffix": {"qq.com", "github.com", "jd.com"}},
+                exact, suffix)[0],
+            {"domain": {"github.com"}, "domain_suffix": {"github.com", "jd.com"}},
+        )
 
     def test_no_overblock(self):
         exact, suffix = build_blacklist({"domain_suffix": {"github.com"}})
@@ -84,6 +199,13 @@ class TestBlacklist(unittest.TestCase):
         self.assertIn("github.com.cn", filtered["domain"])
         self.assertNotIn("api.github.com", filtered["domain"])
         self.assertEqual(removed, 1)
+
+    def test_regex_bypasses_blacklist(self):
+        exact, suffix = build_blacklist({"domain_suffix": {"qq.com"}})
+        filtered, removed = filter_blacklist(
+            {"domain_regex": {"^qq\\.com$"}}, exact, suffix)
+        self.assertIn("^qq\\.com$", filtered["domain_regex"])
+        self.assertEqual(removed, 0)
 
 
 class TestOutput(unittest.TestCase):
@@ -95,20 +217,12 @@ class TestOutput(unittest.TestCase):
                          ["domain", "domain_suffix"])
         self.assertEqual(out["rules"][0]["domain"], ["a.com", "b.com"])
 
-    def test_github_coverage(self):
-        include = defaultdict(set)
-        for cfg in [
-            parse_clash_payload("- +.github.com\n- +.githubusercontent.com"),
-            parse_surge("DOMAIN-SUFFIX,gist.github.com\nDOMAIN,github.com"),
-        ]:
-            for k, v in cfg.items():
-                include[k].update(v)
-        exact, suffix = build_blacklist({"domain": set(), "domain_suffix": {"baidu.com"}})
-        merged, _ = filter_blacklist(include, exact, suffix)
+    def test_field_order(self):
+        merged = {"domain_regex": ["r"], "ip_cidr": ["1.2.3.0/24"],
+                  "domain_keyword": ["k"], "domain_suffix": ["s"], "domain": ["d"]}
         out = build_output(merged)
-        blob = json.dumps(out)
-        for d in ["github.com", "githubusercontent.com", "gist.github.com"]:
-            self.assertIn(d, blob)
+        self.assertEqual([list(r.keys())[0] for r in out["rules"]],
+                         ["domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr"])
 
     def test_atomic_write(self):
         with tempfile.TemporaryDirectory() as d:
@@ -119,8 +233,8 @@ class TestOutput(unittest.TestCase):
             self.assertFalse(os.path.exists(p + ".tmp"))
 
 
-class TestBinaryCollection(unittest.TestCase):
-    def test_fetch_binary_fallback(self):
+class TestFetchBytes(unittest.TestCase):
+    def test_fetch_bytes_fallback(self):
         """首个 URL 返回过短内容时应回退到第二个。"""
         class R:
             def __init__(self, data, ok=True):
@@ -134,21 +248,19 @@ class TestBinaryCollection(unittest.TestCase):
             calls.append(url)
             if "bad" in url:
                 return R(b"404")
-            return R(b"SRSBINARYDATA" * 100)
+            return R(b"GOODTARBALLDATA" * 100)
         import build_rules as mod
         orig = mod.requests.get
         mod.requests.get = fake_get
         try:
-            data = mod.fetch_binary(
-                ["http://bad/x.srs", "http://good/x.srs"], min_size=1024)
-            self.assertEqual(data, b"SRSBINARYDATA" * 100)
-            # 首个 URL 因内容过短被重试后回退，最终成功落在 good URL
-            self.assertEqual(calls[-1], "http://good/x.srs")
-            self.assertIn("http://bad/x.srs", calls)
+            data = mod.fetch_bytes(["http://bad/x", "http://good/x"], min_size=1024)
+            self.assertEqual(data, b"GOODTARBALLDATA" * 100)
+            self.assertEqual(calls[-1], "http://good/x")
+            self.assertIn("http://bad/x", calls)
         finally:
             mod.requests.get = orig
 
-    def test_fetch_binary_all_fail(self):
+    def test_fetch_bytes_all_fail(self):
         import build_rules as mod
         orig = mod.requests.get
         def fake_get(url, **kwargs):
@@ -156,57 +268,9 @@ class TestBinaryCollection(unittest.TestCase):
         mod.requests.get = fake_get
         try:
             with self.assertRaises(RuntimeError):
-                mod.fetch_binary(["http://a/x.srs"], min_size=1024)
+                mod.fetch_bytes(["http://a/x"], min_size=1024)
         finally:
             mod.requests.get = orig
-
-    def test_atomic_write_bytes(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = os.path.join(d, "geosite-cn.srs")
-            atomic_write_bytes(b"\x00\x01SRS", p)
-            self.assertEqual(open(p, "rb").read(), b"\x00\x01SRS")
-            self.assertFalse(os.path.exists(p + ".tmp"))
-
-    def test_collect_geosite_cn_writes_output(self):
-        """collect_geosite_cn 应把下载内容写到 GEOSITE_CN_FILE。"""
-        payload = b"SRS" * 500
-        import build_rules as mod
-        orig_fetch = mod.fetch_binary
-        orig_path = mod.GEOSITE_CN_FILE
-        with tempfile.TemporaryDirectory() as d:
-            target = os.path.join(d, "geosite-cn.srs")
-            mod.fetch_binary = lambda urls: payload
-            mod.GEOSITE_CN_FILE = target
-            try:
-                got = collect_geosite_cn({
-                    "geosite_cn": {"role": "binary", "urls": ["http://x"]}})
-                self.assertEqual(got, payload)
-                self.assertEqual(open(target, "rb").read(), payload)
-            finally:
-                mod.fetch_binary = orig_fetch
-                mod.GEOSITE_CN_FILE = orig_path
-
-    def test_build_global_rules_skips_binary_source(self):
-        """build_global_rules 不应把 role=binary 的源当文本解析。"""
-        import build_rules as mod
-        orig = mod.fetch_text
-        seen = []
-        def fake_fetch(urls):
-            seen.extend(urls)
-            return "- +.example.com"
-        mod.fetch_text = fake_fetch
-        try:
-            mod.build_global_rules({
-                "a": {"role": "include", "format": "clash", "urls": ["http://a"]},
-                "geosite_cn": {"role": "binary", "format": "binary",
-                               "urls": ["http://srs"]},
-                "direct": {"role": "exclude", "format": "clash", "urls": ["http://d"]},
-            })
-            self.assertNotIn("http://srs", seen)
-            self.assertIn("http://a", seen)
-            self.assertIn("http://d", seen)
-        finally:
-            mod.fetch_text = orig
 
 
 if __name__ == "__main__":

@@ -48,11 +48,19 @@ jobs:
               assert d in blob, f'缺少关键域名: {d}'
           print(f'Global_All.json 校验通过: {total} 条规则')
 
-          srs = 'singbox-rules/output/geosite-cn.srs'
-          data = open(srs, 'rb').read()
-          assert len(data) > 10000, f'geosite-cn.srs 异常偏小: {len(data)}'
-          assert data[:3] == b'SRS', f'geosite-cn.srs 魔数错误: {data[:3]!r}'
-          print(f'geosite-cn.srs 校验通过: {len(data)} bytes')
+          cn = 'singbox-rules/output/geosite-cn.json'
+          cn_obj = json.load(open(cn, encoding='utf-8'))
+          assert cn_obj.get('version') == 1, 'geosite-cn version 错误'
+          cn_fields = {k for r in cn_obj['rules'] for k in r}
+          assert 'domain_suffix' in cn_fields, 'geosite-cn 缺少 domain_suffix'
+          cn_total = sum(len(v) for r in cn_obj['rules'] for v in r.values())
+          assert cn_total > 5000, f'geosite-cn 规则数异常偏少: {cn_total}'
+          cn_blob = json.dumps(cn_obj)
+          for d in ('baidu.com', 'qq.com', '12306.cn'):
+              assert d in cn_blob, f'geosite-cn 缺少国内域名: {d}'
+          for d in ('"github.com"', '"google.com"'):
+              assert d not in cn_blob, f'geosite-cn 误收国外域名: {d}'
+          print(f'geosite-cn.json 校验通过: {cn_total} 条规则')
           PY
 
       - name: 提交并推送更改
@@ -60,7 +68,7 @@ jobs:
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add -f singbox-rules/output/Global_All.json
-          git add -f singbox-rules/output/geosite-cn.srs
+          git add -f singbox-rules/output/geosite-cn.json
           if git diff --staged --quiet; then
             echo "没有更改，跳过提交"
           else
