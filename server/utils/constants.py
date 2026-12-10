@@ -46,7 +46,7 @@ FALLBACK_DNS_SERVERS = ['8.8.8.8', '1.1.1.1', '223.5.5.5', '9.9.9.9']
 # 自维护规则集地址（由 singbox-rules 每日采集更新）
 # geosite-cn.srs 源自官方 SagerNet/sing-geosite，经 jsdelivr 分发（binary 格式）
 GEOSITE_CN_RULESET_URL = (
-    'https://cdn.jsdelivr.net/gh/ethanwwan/wan-server@main/'
+    'https://cdn.jsdelivr.net/gh/harmonwan/wan-server@main/'
     'singbox-rules/output/geosite-cn.srs'
 )
 
