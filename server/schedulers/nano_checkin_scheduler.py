@@ -159,14 +159,12 @@ class NanoCheckinScheduler(SchedulerBase):
             return False
 
         if result.get('status') == 'success':
-            # 服务端实际返回字段可能与下面取键不一致，先原样打印完整内容用于核对
+            # 签到字段在 data 信封里；兼容少数版本直接返回顶层字段的情况
+            data = result.get('data') or result
             self.logger.info(
-                f"签到成功原始返回: {json.dumps(result, ensure_ascii=False)}"
-            )
-            self.logger.info(
-                f"签到成功: 连续 {result.get('checkin_days')} 天, "
-                f"获得 {result.get('reward_traffic')}, "
-                f"总计 {result.get('total_traffic')}"
+                f"签到成功: 连续 {data.get('checkin_days')} 天, "
+                f"获得 {data.get('reward_traffic')}, "
+                f"总计 {data.get('total_traffic')}"
             )
             return True
 
